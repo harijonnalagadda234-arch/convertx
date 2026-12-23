@@ -1,4 +1,6 @@
 import os
+import hashlib
+import tempfile
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -74,6 +76,13 @@ MAX_TOTAL_UPLOAD_MB = int(os.getenv("MAX_TOTAL_UPLOAD_MB", "200"))
 MAX_UPLOAD_FILES = int(os.getenv("MAX_UPLOAD_FILES", "20"))
 FILE_RETENTION_HOURS = 1
 TEMP_FILE_RETENTION_SECONDS = min(3600, max(1, int(os.getenv("TEMP_FILE_RETENTION_SECONDS", "3600"))))
-TEMP_CONVERSION_ROOT = Path(os.getenv("TEMP_CONVERSION_ROOT", str(BASE_DIR / ".convertx-temp")))
+TEMP_CONVERSION_ROOT = Path(os.getenv(
+    "TEMP_CONVERSION_ROOT",
+    str(Path(tempfile.gettempdir()) / ("convertx-" + hashlib.sha256(str(BASE_DIR).encode("utf-8")).hexdigest()[:12])),
+))
+MAX_IMAGE_PIXELS = int(os.getenv("MAX_IMAGE_PIXELS", "40000000"))
+MAX_ARCHIVE_ENTRIES = int(os.getenv("MAX_ARCHIVE_ENTRIES", "1000"))
+MAX_ARCHIVE_UNPACKED_MB = int(os.getenv("MAX_ARCHIVE_UNPACKED_MB", "256"))
+MAX_OUTPUT_MB = int(os.getenv("MAX_OUTPUT_MB", "512"))
 
 # Admin-only authentication is enabled; public tools do not require user accounts.

@@ -1,8 +1,11 @@
 import csv
 import io
 import json
+import logging
+import math
 import os
 import shutil
+import stat
 import subprocess
 import zipfile
 import tarfile
@@ -11,6 +14,7 @@ import re
 import time
 import uuid
 from pathlib import Path
+from pathlib import PurePosixPath, PureWindowsPath
 
 import pymupdf
 from PIL import Image, ImageOps
@@ -24,6 +28,8 @@ from pypdf import PdfReader, PdfWriter
 from docx import Document
 from openpyxl import Workbook
 from pptx import Presentation
+
+logger = logging.getLogger(__name__)
 
 try:
     import pillow_heif
@@ -153,46 +159,111 @@ def tool_page(request, slug):
     return render(request, "tools/tool_page.html", {"tool": tool})
 
 def _safe_name(name):
-    return get_valid_filename(Path(name).name)[:180] or "uploaded_file"
+    return get_valid_filename(name.replace("\\", "/").rsplit("/", 1)[-1])[:180] or "uploaded_file"
+
+def _bounded_integer(value, label, minimum, maximum):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise RuntimeError("%s must be a whole number." % label)
+    if not minimum <= number <= maximum:
+        raise RuntimeError("%s must be between %s and %s." % (label, minimum, maximum))
+    return number
+
+def _ffmpeg_time(value, label):
+    if not re.fullmatch(r"(?:(?:\d{1,2}:)?\d{1,2}:\d{1,2}(?:\.\d{1,3})?|\d+(?:\.\d{1,3})?)", value):
+        raise RuntimeError("%s must be a non-negative time in seconds or hh:mm:ss format." % label)
+    return value
 
 def _temp_root():
     return Path(settings.TEMP_CONVERSION_ROOT)
+
+def _private_directory(path):
+    if path.is_symlink():
+        raise RuntimeError("Temporary storage is not available.")
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not path.is_dir():
+        raise RuntimeError("Temporary storage is not available.")
+    if os.name != "nt":
+        if path.stat().st_uid != os.geteuid():
+            raise RuntimeError("Temporary storage is not available.")
+        path.chmod(0o700)
 
 def _retention_seconds():
     return min(3600, max(1, int(settings.TEMP_FILE_RETENTION_SECONDS)))
 
 def cleanup_expired_temp_dirs(now=None):
     root = _temp_root()
-    if not root.exists():
+    current_time = now if now is not None else time.time()
+    cutoff = current_time - _retention_seconds()
+    removed = 0
+    if not root.is_symlink() and root.is_dir():
+        for child in root.iterdir():
+            if not re.fullmatch(r"[0-9a-f]{32}", child.name):
+                continue
+            try:
+                if child.is_symlink() or not child.is_dir():
+                    if child.is_symlink() and child.stat().st_mtime < cutoff:
+                        child.unlink()
+                        removed += 1
+                    continue
+                marker = child / ".created"
+                processing = child / ".processing"
+                timestamp_file = processing if processing.exists() else marker
+                created = timestamp_file.stat().st_mtime if timestamp_file.exists() else child.stat().st_mtime
+                if created < cutoff:
+                    shutil.rmtree(child)
+                    removed += 1
+            except FileNotFoundError:
+                continue
+            except OSError:
+                logger.warning("Could not remove an expired temporary conversion directory.")
+    return removed + cleanup_legacy_media_files(current_time)
+
+def cleanup_legacy_media_files(now=None):
+    media_root = Path(settings.MEDIA_ROOT)
+    if media_root.is_symlink():
         return 0
     current_time = now if now is not None else time.time()
     cutoff = current_time - _retention_seconds()
     removed = 0
-    for child in root.iterdir():
-        if not re.fullmatch(r"[0-9a-f]{32}", child.name):
+    for folder_name in ("uploads", "converted", "work"):
+        folder = media_root / folder_name
+        if folder.is_symlink() or not folder.is_dir():
             continue
-        try:
-            if child.is_symlink() or not child.is_dir():
-                if child.is_symlink() and child.stat().st_mtime < cutoff:
-                    child.unlink()
-                    removed += 1
-                continue
-            marker = child / ".created"
-            processing = child / ".processing"
-            timestamp_file = processing if processing.exists() else marker
-            created = timestamp_file.stat().st_mtime if timestamp_file.exists() else child.stat().st_mtime
-            if created < cutoff:
-                shutil.rmtree(child)
-                removed += 1
-        except FileNotFoundError:
-            continue
+        for current, directories, filenames in os.walk(folder, topdown=False, followlinks=False):
+            current_path = Path(current)
+            for name in filenames:
+                path = current_path / name
+                try:
+                    info = path.lstat()
+                    if info.st_mtime < cutoff and (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+                        path.unlink()
+                        removed += 1
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    logger.warning("Could not remove an expired legacy conversion file.")
+            for name in directories:
+                path = current_path / name
+                try:
+                    if path.is_symlink():
+                        if path.lstat().st_mtime < cutoff:
+                            path.unlink()
+                            removed += 1
+                    else:
+                        path.rmdir()
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    continue
     return removed
 
 def _new_temp_dir():
     root = _temp_root()
-    root.mkdir(parents=True, exist_ok=True)
+    _private_directory(root)
     directory = root / uuid.uuid4().hex
-    directory.mkdir()
+    directory.mkdir(mode=0o700)
     (directory / ".created").touch()
     (directory / ".processing").touch()
     return directory
@@ -200,6 +271,204 @@ def _new_temp_dir():
 def _remove_temp_dir(directory):
     if directory is not None:
         shutil.rmtree(directory, ignore_errors=True)
+
+_UPLOAD_MIME_TYPES = {
+    ".pdf": {"application/pdf"},
+    ".jpg": {"image/jpeg", "image/pjpeg"}, ".jpeg": {"image/jpeg", "image/pjpeg"},
+    ".png": {"image/png"}, ".webp": {"image/webp"}, ".bmp": {"image/bmp", "image/x-ms-bmp"},
+    ".gif": {"image/gif"}, ".tif": {"image/tiff"}, ".tiff": {"image/tiff"},
+    ".heic": {"image/heic", "image/heif"}, ".heif": {"image/heif", "image/heic"},
+    ".doc": {"application/msword"}, ".docx": {"application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+    ".xlsx": {"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+    ".pptx": {"application/vnd.openxmlformats-officedocument.presentationml.presentation"},
+    ".rtf": {"application/rtf", "text/rtf", "application/x-rtf"},
+    ".csv": {"text/csv", "application/csv", "application/vnd.ms-excel"},
+    ".json": {"application/json", "text/json"}, ".xml": {"application/xml", "text/xml"},
+    ".html": {"text/html", "application/xhtml+xml"}, ".htm": {"text/html", "application/xhtml+xml"},
+    ".txt": {"text/plain"},
+    ".mp4": {"video/mp4", "application/mp4"}, ".mov": {"video/quicktime"},
+    ".mkv": {"video/x-matroska"}, ".webm": {"video/webm", "audio/webm"},
+    ".avi": {"video/x-msvideo", "video/avi"},
+    ".mp3": {"audio/mpeg", "audio/mp3"}, ".wav": {"audio/wav", "audio/x-wav"},
+    ".m4a": {"audio/mp4", "audio/x-m4a"}, ".flac": {"audio/flac", "audio/x-flac"},
+    ".aac": {"audio/aac", "audio/x-aac"}, ".ogg": {"audio/ogg", "application/ogg"},
+    ".zip": {"application/zip", "application/x-zip-compressed"},
+    ".tar": {"application/x-tar"}, ".tar.gz": {"application/gzip", "application/x-gzip"},
+    ".tgz": {"application/gzip", "application/x-gzip"},
+    ".7z": {"application/x-7z-compressed"}, ".rar": {"application/vnd.rar", "application/x-rar-compressed"},
+}
+_GENERIC_MIME_TYPES = {"application/octet-stream", "binary/octet-stream"}
+
+def _upload_extension(name):
+    normalized = name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if normalized.endswith(".tar.gz"):
+        return ".tar.gz"
+    return Path(normalized).suffix
+
+def _is_safe_archive_name(name):
+    normalized = name.replace("\\", "/")
+    posix_path = PurePosixPath(normalized)
+    windows_path = PureWindowsPath(name)
+    return (
+        bool(normalized)
+        and "\x00" not in normalized
+        and not posix_path.is_absolute()
+        and not windows_path.is_absolute()
+        and not windows_path.drive
+        and ".." not in posix_path.parts
+    )
+
+def _validate_upload_content(upload):
+    extension = _upload_extension(upload.name)
+    claimed_mime = (upload.content_type or "").split(";", 1)[0].strip().lower()
+    expected_mimes = _UPLOAD_MIME_TYPES.get(extension)
+    if expected_mimes and claimed_mime and claimed_mime not in expected_mimes | _GENERIC_MIME_TYPES:
+        return False
+    if upload.size == 0:
+        return False
+
+    upload.seek(0)
+    header = upload.read(64)
+    upload.seek(0)
+    if extension == ".pdf":
+        return header.startswith(b"%PDF-")
+    image_formats = {
+        ".jpg": {"JPEG"}, ".jpeg": {"JPEG"}, ".png": {"PNG"}, ".webp": {"WEBP"},
+        ".bmp": {"BMP"}, ".gif": {"GIF"}, ".tif": {"TIFF"}, ".tiff": {"TIFF"},
+        ".heic": {"HEIF"}, ".heif": {"HEIF"},
+    }
+    if extension in image_formats:
+        try:
+            with Image.open(upload) as image:
+                if image.format not in image_formats[extension] or image.width * image.height > settings.MAX_IMAGE_PIXELS:
+                    return False
+                image.verify()
+                return True
+        except (OSError, ValueError, Image.DecompressionBombError):
+            return False
+        finally:
+            upload.seek(0)
+    if extension in (".docx", ".xlsx", ".pptx", ".zip"):
+        required_parts = {
+            ".docx": "word/document.xml",
+            ".xlsx": "xl/workbook.xml",
+            ".pptx": "ppt/presentation.xml",
+        }
+        try:
+            with zipfile.ZipFile(upload) as archive:
+                names = set(archive.namelist())
+                if extension == ".zip":
+                    return True
+                return "[Content_Types].xml" in names and required_parts[extension] in names
+        except (OSError, zipfile.BadZipFile):
+            return False
+        finally:
+            upload.seek(0)
+    if extension in (".tar", ".tar.gz", ".tgz"):
+        try:
+            with tarfile.open(fileobj=upload, mode="r:*"):
+                return True
+        except (OSError, tarfile.TarError):
+            return False
+        finally:
+            upload.seek(0)
+    if extension == ".7z":
+        return header.startswith(b"7z\xbc\xaf\x27\x1c")
+    if extension == ".rar":
+        return header.startswith((b"Rar!\x1a\x07\x00", b"Rar!\x1a\x07\x01\x00"))
+    if extension == ".doc":
+        return header.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+    if extension in (".mp4", ".mov", ".m4a"):
+        return len(header) >= 8 and header[4:8] == b"ftyp"
+    if extension == ".avi":
+        return header.startswith(b"RIFF") and header[8:12] == b"AVI "
+    if extension == ".wav":
+        return header.startswith(b"RIFF") and header[8:12] == b"WAVE"
+    if extension in (".mkv", ".webm"):
+        return header.startswith(b"\x1a\x45\xdf\xa3")
+    if extension == ".flac":
+        return header.startswith(b"fLaC")
+    if extension == ".mp3":
+        return header.startswith(b"ID3") or (len(header) > 1 and header[0] == 0xff and header[1] & 0xe0 == 0xe0)
+    if extension == ".aac":
+        return len(header) > 1 and header[0] == 0xff and header[1] & 0xf6 == 0xf0
+    if extension == ".ogg":
+        return header.startswith(b"OggS")
+    if extension == ".rtf":
+        return header.lstrip().startswith(b"{\\rtf")
+    if extension in (".json", ".xml"):
+        try:
+            if extension == ".json":
+                json.load(upload)
+            else:
+                ET.parse(upload)
+            return True
+        except (UnicodeDecodeError, json.JSONDecodeError, ET.ParseError, OSError):
+            return False
+        finally:
+            upload.seek(0)
+    if extension in (".csv", ".txt", ".html", ".htm"):
+        try:
+            sample = upload.read(8192).decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return False
+        finally:
+            upload.seek(0)
+        if "\x00" in sample:
+            return False
+        if extension in (".html", ".htm"):
+            return bool(re.search(r"<\s*(?:!doctype\s+html|html|head|body|[a-z][\w:-]*)\b", sample, re.I))
+        return True
+    return True
+
+def _safe_extract_zip(path):
+    maximum_entries = settings.MAX_ARCHIVE_ENTRIES
+    maximum_bytes = settings.MAX_ARCHIVE_UNPACKED_MB * 1024 * 1024
+    with zipfile.ZipFile(path) as archive:
+        members = archive.infolist()
+        if len(members) > maximum_entries:
+            raise RuntimeError("Archive contains too many entries.")
+        total_size = 0
+        for member in members:
+            if not _is_safe_archive_name(member.filename):
+                raise RuntimeError("Unsafe archive path detected.")
+            mode = (member.external_attr >> 16) & 0xFFFF
+            if stat.S_ISLNK(mode):
+                raise RuntimeError("Archive links are not supported.")
+            total_size += member.file_size
+            if total_size > maximum_bytes:
+                raise RuntimeError("Archive is too large to extract safely.")
+            if member.file_size > 10 * 1024 * 1024 and member.compress_size and member.file_size / member.compress_size > 1000:
+                raise RuntimeError("Archive compression ratio is unsafe.")
+        return members
+
+def _copy_limited(source, destination, maximum_bytes):
+    copied = 0
+    while True:
+        chunk = source.read(64 * 1024)
+        if not chunk:
+            return copied
+        copied += len(chunk)
+        if copied > maximum_bytes:
+            raise RuntimeError("Archive is too large to extract safely.")
+        destination.write(chunk)
+
+def _write_extracted_tree_to_zip(extracted_directory, archive_path):
+    root = extracted_directory.resolve()
+    total_size = 0
+    maximum_bytes = settings.MAX_ARCHIVE_UNPACKED_MB * 1024 * 1024
+    with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive:
+        for path in root.rglob("*"):
+            if path.is_symlink():
+                raise RuntimeError("Archive links are not supported.")
+            resolved = path.resolve()
+            if os.path.commonpath((str(root), str(resolved))) != str(root):
+                raise RuntimeError("Unsafe archive path detected.")
+            if path.is_file():
+                total_size += path.stat().st_size
+                if total_size > maximum_bytes:
+                    raise RuntimeError("Archive is too large to extract safely.")
+                archive.write(path, path.relative_to(root).as_posix())
 
 def _conversion_error_message(exc):
     generic = "The file could not be processed. Check its format and settings, then try again."
@@ -250,14 +519,20 @@ def _libreoffice_convert(source, output_dir, output_format):
 
 def _manual_image(source, output_dir, request):
     im = _open_image(source.path).copy()
-    width = int(request.POST.get("width") or 0)
-    height = int(request.POST.get("height") or 0)
+    width_raw = request.POST.get("width", "").strip()
+    height_raw = request.POST.get("height", "").strip()
+    width = _bounded_integer(width_raw, "Width", 0, 20000) if width_raw else 0
+    height = _bounded_integer(height_raw, "Height", 0, 20000) if height_raw else 0
     if width or height:
         im.thumbnail((width or im.width, height or im.height), Image.Resampling.LANCZOS)
+    if im.width * im.height > settings.MAX_IMAGE_PIXELS:
+        raise RuntimeError("The requested image dimensions exceed the pixel limit.")
     target_mb = float(request.POST.get("target_mb") or 0)
     target_bytes = target_mb * 1024 * 1024
     fmt_name = (request.POST.get("output_format") or "JPG").upper()
-    fmt = {"JPG":"JPEG","JPEG":"JPEG","PNG":"PNG","WEBP":"WEBP"}.get(fmt_name, "JPEG")
+    fmt = {"JPG":"JPEG","JPEG":"JPEG","PNG":"PNG","WEBP":"WEBP"}.get(fmt_name)
+    if fmt is None:
+        raise RuntimeError("Choose JPG, PNG, or WEBP as the output format.")
     suffix = {"JPEG":".jpg","PNG":".png","WEBP":".webp"}[fmt]
     output = output_dir / ("compressed" + suffix)
     quality = 90
@@ -283,8 +558,10 @@ def _manual_pdf(source, output_dir, request):
     target_mb = float(request.POST.get("target_mb") or 0)
     target_bytes = target_mb * 1024 * 1024
     level = (request.POST.get("compression") or "medium").lower()
-    image_quality = int(request.POST.get("image_quality") or {"low":85,"medium":65,"high":45}.get(level,65))
-    dpi = int(request.POST.get("dpi") or {"low":150,"medium":120,"high":96}.get(level,120))
+    if level not in {"low", "medium", "high"}:
+        raise RuntimeError("Choose low, medium, or high PDF compression.")
+    image_quality = _bounded_integer(request.POST.get("image_quality") or {"low":85,"medium":65,"high":45}.get(level,65), "Image quality", 1, 100)
+    dpi = _bounded_integer(request.POST.get("dpi") or {"low":150,"medium":120,"high":96}.get(level,120), "DPI", 72, 300)
     doc = pymupdf.open(source.path)
     output = output_dir / "compressed.pdf"
     doc.save(output, garbage=4, deflate=True, clean=True)
@@ -342,7 +619,9 @@ def _convert(slug, uploaded_paths, output_dir, request):
     if slug == "compress-pdf":
         return _manual_pdf(source, output_dir, request)
     if slug == "rotate-pdf":
-        angle = int(request.POST.get("angle") or 90)
+        angle = _bounded_integer(request.POST.get("angle") or 90, "Rotation angle", 90, 270)
+        if angle not in (90, 180, 270):
+            raise RuntimeError("Rotation angle must be 90, 180, or 270 degrees.")
         reader = PdfReader(source.path); writer = PdfWriter()
         for page in reader.pages:
             page.rotate(angle); writer.add_page(page)
@@ -412,8 +691,17 @@ def _convert(slug, uploaded_paths, output_dir, request):
             for part in pages.split(","):
                 part = part.strip()
                 if "-" in part:
-                    a,b = part.split("-",1); selected.update(range(int(a)-1,int(b)))
-                elif part.isdigit(): selected.add(int(part)-1)
+                    start_text, end_text = part.split("-", 1)
+                    start = _bounded_integer(start_text, "Page number", 1, len(reader.pages))
+                    end = _bounded_integer(end_text, "Page number", 1, len(reader.pages))
+                    if end < start:
+                        raise RuntimeError("Page ranges must be in ascending order.")
+                    selected.update(range(start - 1, end))
+                elif part.isdigit():
+                    page_number = _bounded_integer(part, "Page number", 1, len(reader.pages))
+                    selected.add(page_number - 1)
+                else:
+                    raise RuntimeError("Enter pages as numbers or ascending ranges.")
         if slug == "organize-pdf":
             selected = set(range(len(reader.pages)-1,-1,-1))
         elif slug == "remove-pdf-pages":
@@ -458,21 +746,31 @@ def _convert(slug, uploaded_paths, output_dir, request):
     if slug in ("resize-image","crop-image","rotate-image","flip-image","compress-image","image-metadata"):
         im = _open_image(source.path)
         if slug == "resize-image":
-            width = int(request.POST.get("width") or im.width)
-            height = int(request.POST.get("height") or im.height)
+            width = _bounded_integer(request.POST.get("width") or im.width, "Width", 1, 20000)
+            height = _bounded_integer(request.POST.get("height") or im.height, "Height", 1, 20000)
+            if width * height > settings.MAX_IMAGE_PIXELS:
+                raise RuntimeError("The requested image dimensions exceed the pixel limit.")
             im = im.resize((max(1,width),max(1,height)), Image.Resampling.LANCZOS)
             output = output_dir / ("resized"+ext)
             im.save(output)
             return output
         if slug == "crop-image":
-            x=int(request.POST.get("x") or 0); y=int(request.POST.get("y") or 0)
-            width=int(request.POST.get("width") or im.width); height=int(request.POST.get("height") or im.height)
+            x = _bounded_integer(request.POST.get("x") or 0, "X position", 0, 20000)
+            y = _bounded_integer(request.POST.get("y") or 0, "Y position", 0, 20000)
+            width = _bounded_integer(request.POST.get("width") or im.width, "Width", 1, 20000)
+            height = _bounded_integer(request.POST.get("height") or im.height, "Height", 1, 20000)
+            if x + width > im.width or y + height > im.height or width * height > settings.MAX_IMAGE_PIXELS:
+                raise RuntimeError("The crop rectangle must fit within the image and pixel limit.")
             output = output_dir / ("cropped"+ext); im.crop((x,y,x+width,y+height)).save(output); return output
         if slug == "rotate-image":
-            angle=int(request.POST.get("angle") or 90)
+            angle = _bounded_integer(request.POST.get("angle") or 90, "Rotation angle", 90, 270)
+            if angle not in (90, 180, 270):
+                raise RuntimeError("Rotation angle must be 90, 180, or 270 degrees.")
             output = output_dir / ("rotated"+ext); im.rotate(-angle,expand=True).save(output); return output
         if slug == "flip-image":
             mode=request.POST.get("direction") or "horizontal"
+            if mode not in ("horizontal", "vertical"):
+                raise RuntimeError("Choose horizontal or vertical flipping.")
             im = im.transpose(Image.Transpose.FLIP_LEFT_RIGHT if mode=="horizontal" else Image.Transpose.FLIP_TOP_BOTTOM)
             output=output_dir/("flipped"+ext); im.save(output); return output
         if slug == "compress-image":
@@ -586,6 +884,8 @@ def _convert(slug, uploaded_paths, output_dir, request):
     if slug in ("video-to-mp3","video-to-audio","audio-to-mp3","wav-to-mp3","m4a-to-mp3","flac-to-mp3","aac-to-mp3","compress-audio"):
         output=output_dir/"converted.mp3"
         bitrate=request.POST.get("bitrate") or "192k"
+        if bitrate not in {"64k", "96k", "128k", "160k", "192k", "256k", "320k"}:
+            raise RuntimeError("Choose a supported audio bitrate.")
         _run_ffmpeg(["-i",source.path,"-vn","-codec:a","libmp3lame","-b:a",bitrate,str(output)])
         return output
     if slug=="mp3-to-wav":
@@ -593,7 +893,10 @@ def _convert(slug, uploaded_paths, output_dir, request):
     if slug=="mp3-to-aac":
         output=output_dir/"converted.aac"; _run_ffmpeg(["-i",source.path,"-codec:a","aac",str(output)]); return output
     if slug=="trim-audio":
-        start=request.POST.get("start") or "0"; end=request.POST.get("end") or ""
+        start = _ffmpeg_time(request.POST.get("start") or "0", "Start time")
+        end = request.POST.get("end") or ""
+        if end:
+            end = _ffmpeg_time(end, "End time")
         args=["-i",source.path,"-ss",start]
         if end: args += ["-to",end]
         output=output_dir/("trimmed"+ext); args += [str(output)]
@@ -604,22 +907,29 @@ def _convert(slug, uploaded_paths, output_dir, request):
         return output
     if slug=="compress-video":
         output=output_dir/"compressed.mp4"
-        crf=request.POST.get("quality") or "28"
+        crf = str(_bounded_integer(request.POST.get("quality") or 28, "Video quality", 18, 38))
         _run_ffmpeg(["-i",source.path,"-vcodec","libx264","-crf",crf,"-preset","medium","-acodec","aac",str(output)])
         return output
     if slug=="resize-video":
-        width=request.POST.get("width") or "-2"; height=request.POST.get("height") or "-2"
+        width = _bounded_integer(request.POST.get("width") or 1280, "Width", 2, 4096)
+        height = _bounded_integer(request.POST.get("height") or 720, "Height", 2, 4096)
+        if width * height > 16_777_216:
+            raise RuntimeError("The requested video dimensions exceed the pixel limit.")
         output=output_dir/"resized.mp4"
-        _run_ffmpeg(["-i",source.path,"-vf","scale=%s:%s"%(width,height),"-c:a","copy",str(output)])
+        scale_filter = "scale=%d:%d:force_original_aspect_ratio=decrease:force_divisible_by=2" % (width, height)
+        _run_ffmpeg(["-i",source.path,"-vf",scale_filter,"-c:a","copy",str(output)])
         return output
     if slug=="trim-video":
-        start=request.POST.get("start") or "0"; end=request.POST.get("end") or ""
+        start = _ffmpeg_time(request.POST.get("start") or "0", "Start time")
+        end = request.POST.get("end") or ""
+        if end:
+            end = _ffmpeg_time(end, "End time")
         args=["-i",source.path,"-ss",start]
         if end: args += ["-to",end]
         output=output_dir/"trimmed.mp4"; args += ["-c","copy",str(output)]
         _run_ffmpeg(args); return output
     if slug=="video-thumbnail":
-        timestamp=request.POST.get("timestamp") or "00:00:01"
+        timestamp = _ffmpeg_time(request.POST.get("timestamp") or "00:00:01", "Timestamp")
         output=output_dir/"thumbnail.jpg"
         _run_ffmpeg(["-i",source.path,"-ss",timestamp,"-frames:v","1",str(output)])
         return output
@@ -630,11 +940,15 @@ def _convert(slug, uploaded_paths, output_dir, request):
         return archive
     if slug=="extract-zip":
         archive=output_dir/"extracted-files.zip"
-        members=_safe_extract_zip(source.path,output_dir)
+        members=_safe_extract_zip(source.path)
+        total_copied = 0
+        maximum_bytes = settings.MAX_ARCHIVE_UNPACKED_MB * 1024 * 1024
         with zipfile.ZipFile(source.path) as zin, zipfile.ZipFile(archive,"w",zipfile.ZIP_DEFLATED) as zout:
             for m in members:
                 if not m.is_dir():
-                    zout.writestr(Path(m.filename).name,zin.read(m))
+                    output_name = PurePosixPath(m.filename.replace("\\", "/")).name
+                    with zin.open(m) as source_file, zout.open(output_name, "w", force_zip64=True) as output_file:
+                        total_copied += _copy_limited(source_file, output_file, maximum_bytes - total_copied)
         return archive
     if slug in ("create-tar","create-targz"):
         mode="w:gz" if slug=="create-targz" else "w"
@@ -648,17 +962,19 @@ def _convert(slug, uploaded_paths, output_dir, request):
                 import py7zr
             except ImportError:
                 raise RuntimeError("7Z support requires py7zr. Install with: pip install py7zr")
-            archive=output_dir/"extracted.7z"
+            archive=output_dir/"extracted-7z.zip"
             with py7zr.SevenZipFile(source.path,"r") as z:
-                names=[m.filename for m in z.list()]
-                if len(names)>1000 or sum(getattr(m,"uncompressed",0) or 0 for m in z.list())>1024*1024*1024: raise RuntimeError("Archive is too large or contains too many entries.")
-                for name in names:
-                    if Path(name).is_absolute() or ".." in Path(name).parts: raise RuntimeError("Unsafe archive path detected.")
+                entries = z.list()
+                if len(entries) > settings.MAX_ARCHIVE_ENTRIES or sum(getattr(m, "uncompressed", 0) or 0 for m in entries) > settings.MAX_ARCHIVE_UNPACKED_MB * 1024 * 1024:
+                    raise RuntimeError("Archive is too large or contains too many entries.")
+                for entry in entries:
+                    is_symlink = getattr(entry, "is_symlink", False)
+                    if callable(is_symlink):
+                        is_symlink = is_symlink()
+                    if not _is_safe_archive_name(entry.filename) or is_symlink:
+                        raise RuntimeError("Unsafe archive path detected.")
                 z.extractall(output_dir/"safe")
-            with zipfile.ZipFile(archive,"w",zipfile.ZIP_DEFLATED) as out:
-                safe=output_dir/"safe"
-                for p in safe.rglob("*"):
-                    if p.is_file(): out.write(p,p.relative_to(safe).as_posix())
+            _write_extracted_tree_to_zip(output_dir/"safe", archive)
             return archive
         if slug=="extract-rar":
             try:
@@ -666,31 +982,44 @@ def _convert(slug, uploaded_paths, output_dir, request):
             except ImportError:
                 raise RuntimeError("RAR support requires rarfile and an external unrar executable.")
             with rarfile.RarFile(source.path) as z:
-                names=z.namelist()
-                if len(names)>1000: raise RuntimeError("Archive contains too many entries.")
-                for name in names:
-                    if Path(name).is_absolute() or ".." in Path(name).parts: raise RuntimeError("Unsafe archive path detected.")
+                entries = z.infolist()
+                if len(entries) > settings.MAX_ARCHIVE_ENTRIES or sum(getattr(entry, "file_size", 0) or 0 for entry in entries) > settings.MAX_ARCHIVE_UNPACKED_MB * 1024 * 1024:
+                    raise RuntimeError("Archive is too large or contains too many entries.")
+                for entry in entries:
+                    is_symlink = getattr(entry, "is_symlink", False)
+                    if callable(is_symlink):
+                        is_symlink = is_symlink()
+                    if not _is_safe_archive_name(entry.filename) or is_symlink:
+                        raise RuntimeError("Unsafe archive path detected.")
                 z.extractall(output_dir/"safe")
             archive=output_dir/"extracted-rar.zip"
-            with zipfile.ZipFile(archive,"w",zipfile.ZIP_DEFLATED) as out:
-                for p in (output_dir/"safe").rglob("*"):
-                    if p.is_file(): out.write(p,p.relative_to(output_dir/"safe").as_posix())
+            _write_extracted_tree_to_zip(output_dir/"safe", archive)
             return archive
         archive=output_dir/"extracted-tar.zip"
         mode="r:gz" if slug=="extract-targz" else "r:"
         with tarfile.open(source.path,mode) as tf:
-            members=tf.getmembers()
-            if len(members)>1000: raise RuntimeError("Archive contains too many entries.")
-            total=sum(m.size for m in members)
-            if total>1024*1024*1024: raise RuntimeError("Archive is too large to extract safely.")
+            members=[]
+            total=0
+            for member in tf:
+                members.append(member)
+                total += member.size
+                if len(members)>settings.MAX_ARCHIVE_ENTRIES:
+                    raise RuntimeError("Archive contains too many entries.")
+                if total>settings.MAX_ARCHIVE_UNPACKED_MB*1024*1024:
+                    raise RuntimeError("Archive is too large to extract safely.")
             for m in members:
-                target=Path(m.name)
-                if target.is_absolute() or ".." in target.parts: raise RuntimeError("Unsafe archive path detected.")
+                if not _is_safe_archive_name(m.name):
+                    raise RuntimeError("Unsafe archive path detected.")
             with zipfile.ZipFile(archive,"w",zipfile.ZIP_DEFLATED) as out:
+                total_copied = 0
+                maximum_bytes = settings.MAX_ARCHIVE_UNPACKED_MB * 1024 * 1024
                 for m in members:
                     if m.isfile():
                         f=tf.extractfile(m)
-                        if f: out.writestr(Path(m.name).name,f.read())
+                        if f:
+                            output_name = PurePosixPath(m.name.replace("\\", "/")).name
+                            with f, out.open(output_name, "w", force_zip64=True) as output_file:
+                                total_copied += _copy_limited(f, output_file, maximum_bytes - total_copied)
         return archive
     raise RuntimeError("This tool is listed but its processing engine is not available yet.")
 
@@ -713,19 +1042,21 @@ def process_file(request, slug):
         return JsonResponse({"error":"This tool accepts one file at a time."}, status=400)
     allowed = tool["accept"]
     allowed_extensions = allowed.lower().split(",")
-    if allowed != "*" and any(not any(Path(f.name).name.lower().endswith(extension) for extension in allowed_extensions) for f in uploaded):
+    if allowed != "*" and any(not any(f.name.replace("\\", "/").rsplit("/", 1)[-1].lower().endswith(extension) for extension in allowed_extensions) for f in uploaded):
         return JsonResponse({"error":"One or more files have an unsupported extension."}, status=400)
     for f in uploaded:
-        suffix=Path(f.name).suffix.lower()
-        head=f.read(8); f.seek(0)
-        if suffix==".pdf" and not head.startswith(b"%PDF"):
-            return JsonResponse({"error":"The uploaded PDF content is invalid."},status=400)
-        if suffix in (".jpg",".jpeg",".png",".webp",".bmp",".gif",".tif",".tiff",".heic",".heif"):
-            try:
-                with Image.open(f) as im: im.verify()
-            except Exception:
-                return JsonResponse({"error":"The uploaded image content is invalid."},status=400)
-            f.seek(0)
+        if not _validate_upload_content(f):
+            return JsonResponse({"error":"The uploaded file content or MIME type does not match its extension."},status=400)
+    target_mb = request.POST.get("target_mb", "").strip()
+    if target_mb:
+        try:
+            target_value = float(target_mb)
+        except ValueError:
+            return JsonResponse({"error":"Target size must be a positive number of MB."}, status=400)
+        if not math.isfinite(target_value) or target_value <= 0:
+            return JsonResponse({"error":"Target size must be a positive number of MB."}, status=400)
+        if target_value > settings.MAX_OUTPUT_MB:
+            return JsonResponse({"error":"Target size cannot exceed the configured output-size limit."}, status=400)
     tmp = None
     try:
         tmp = _new_temp_dir()
@@ -739,8 +1070,12 @@ def process_file(request, slug):
             with open(p, "wb") as out:
                 for chunk in f.chunks(): out.write(chunk)
             paths.append(type("LocalFile", (), {"path":str(p),"name":original_name})())
-        result = Path(_convert(slug, paths, tmp, request)).resolve()
-        if os.path.commonpath((str(tmp.resolve()), str(result))) != str(tmp.resolve()) or not result.is_file():
+        converted = Path(_convert(slug, paths, tmp, request))
+        if converted.is_symlink():
+            raise RuntimeError("The conversion did not produce a valid output file.")
+        result = converted.resolve()
+        resolved_tmp = tmp.resolve()
+        if os.path.commonpath((str(resolved_tmp), str(result))) != str(resolved_tmp) or not result.is_file():
             raise RuntimeError("The conversion did not produce a valid output file.")
         output_name = _safe_name(result.name)
         output_suffix = result.suffix.lower()
@@ -748,17 +1083,15 @@ def process_file(request, slug):
         result.replace(published)
         original_size = sum(f.size for f in uploaded)
         output_size = published.stat().st_size
+        if output_size == 0 or output_size > settings.MAX_OUTPUT_MB * 1024 * 1024:
+            raise RuntimeError("The output is empty or exceeds the configured output-size limit.")
         saved = max(0, original_size - output_size)
         percentage = round((saved / original_size * 100), 2) if original_size else 0
-        target_mb = request.POST.get("target_mb")
         target_met = None
         target_message = None
         if target_mb:
-            try:
-                target_met = output_size <= float(target_mb) * 1024 * 1024
-                target_message = "Target size achieved." if target_met else "Target size was not achievable; the smallest practical output is shown."
-            except (TypeError, ValueError):
-                target_met = None
+            target_met = output_size <= target_value * 1024 * 1024
+            target_message = "Target size achieved." if target_met else "Target size was not achievable; the smallest practical output is shown."
         for child in tmp.iterdir():
             if child not in (published, tmp / ".created", tmp / ".processing"):
                 if child.is_dir() and not child.is_symlink():
@@ -768,17 +1101,27 @@ def process_file(request, slug):
         (tmp / ".processing").touch()
         (tmp / ".created").touch()
         (tmp / ".processing").unlink(missing_ok=True)
-        token = signing.dumps(
-            {"directory":tmp.name,"file":published.name,"name":output_name},
-            salt="tools.temporary-download",
-            compress=True,
+        response = TemporaryFileResponse(
+            published.open("rb"),
+            as_attachment=True,
+            filename=output_name,
+            temp_directory=tmp,
         )
-        return JsonResponse({
-            "status":"completed","download_url":f"/download/{token}/","output_name":output_name,
-            "original_size":original_size,"output_size":output_size,"saved_size":saved,"compression_percentage":percentage,
-            "target_met":target_met,"target_message":target_message
-        })
+        response["Cache-Control"] = "private, no-store"
+        response["Pragma"] = "no-cache"
+        response["X-Content-Type-Options"] = "nosniff"
+        response["X-ConvertX-Original-Size"] = str(original_size)
+        response["X-ConvertX-Output-Size"] = str(output_size)
+        response["X-ConvertX-Saved-Size"] = str(saved)
+        response["X-ConvertX-Compression-Percentage"] = str(percentage)
+        response["X-ConvertX-Target-Met"] = "" if target_met is None else str(target_met).lower()
+        response["X-ConvertX-Target-Message"] = target_message or ""
+        return response
     except Exception as exc:
+        if isinstance(exc, RuntimeError):
+            logger.warning("Conversion failed for tool %s: %s", slug, _conversion_error_message(exc))
+        else:
+            logger.exception("Conversion failed for tool %s.", slug)
         _remove_temp_dir(tmp)
         return JsonResponse({"status":"failed","error":_conversion_error_message(exc)}, status=400)
 
@@ -794,15 +1137,21 @@ def download_file(request, token):
     download_name = payload.get("name", "convertx-output")
     if not re.fullmatch(r"[0-9a-f]{32}", directory_name) or not re.fullmatch(r"[0-9a-f]{32}\.[a-z0-9]{1,10}", filename):
         raise Http404("Download unavailable")
-    temp_directory = _temp_root() / directory_name
+    temp_root = _temp_root()
+    if temp_root.is_symlink():
+        raise Http404("Download unavailable")
+    temp_directory = temp_root / directory_name
     output_path = temp_directory / filename
-    if not output_path.is_file() or output_path.is_symlink():
+    if temp_directory.is_symlink() or output_path.is_symlink() or not output_path.is_file():
         raise Http404("Download unavailable")
     try:
         file_handle = output_path.open("rb")
     except OSError:
         raise Http404("Download unavailable")
-    return TemporaryFileResponse(file_handle, as_attachment=True, filename=_safe_name(download_name), temp_directory=temp_directory)
+    response = TemporaryFileResponse(file_handle, as_attachment=True, filename=_safe_name(download_name), temp_directory=temp_directory)
+    response["Cache-Control"] = "private, no-store"
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
 
 class TemporaryFileCleanupMiddleware:
     def __init__(self, get_response):

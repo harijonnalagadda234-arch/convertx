@@ -6,4 +6,4 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         count = cleanup_expired_temp_dirs()
-        self.stdout.write(self.style.SUCCESS(f"Removed {count} expired temporary conversion directories."))
+        self.stdout.write(self.style.SUCCESS(f"Removed {count} expired temporary and legacy conversion files."))

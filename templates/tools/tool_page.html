@@ -48,7 +48,7 @@
     {% elif tool.slug == "trim-video" or tool.slug == "trim-audio" %}
     <div class="tool-settings"><label>Start (seconds or hh:mm:ss)<input type="text" name="start" value="0"></label><label>End (seconds or hh:mm:ss)<input type="text" name="end"></label></div>
     {% elif tool.slug == "resize-video" %}
-    <div class="tool-settings"><label>Width<input type="number" name="width" value="-2"></label><label>Height<input type="number" name="height" value="-2"></label></div>
+    <div class="tool-settings"><label>Width<input type="number" name="width" min="2" max="4096" value="1280"></label><label>Height<input type="number" name="height" min="2" max="4096" value="720"></label></div>
     {% elif tool.slug == "compress-video" %}
     <div class="tool-settings"><label>CRF quality (18-38)<input type="number" name="quality" min="18" max="38" value="28"></label></div>
     {% elif tool.slug == "video-thumbnail" %}
@@ -59,7 +59,7 @@
     <button class="btn primary process-btn" type="submit">Convert file <span aria-hidden="true">↗</span></button>
   </form>
   <div id="result" class="result-panel" hidden aria-live="polite" role="status"></div>
-  <div class="privacy-note"><span class="privacy-indicator"></span> Your files are processed temporarily and removed after download.</div>
+  <div class="privacy-note"><span class="privacy-indicator"></span> Files are processed in private temporary storage and removed when the download response finishes.</div>
 </section>
 {% endblock %}
 {% block scripts %}<script src="{% static 'js/upload.js' %}"></script>{% endblock %}

@@ -17,7 +17,7 @@ ConvertX provides browser-based tools for common PDF, image, document, data, aud
 - Django-powered public homepage, searchable tool directory, and tool-specific upload pages.
 - 93 registered tools across seven categories.
 - Image and PDF compression controls with actual output-size reporting.
-- Private, temporary conversion storage; conversion requests do not create `ConversionJob` rows.
+- Private, temporary conversion storage; conversion requests do not create database jobs.
 - MySQL remains configured for Django administration and related framework data, not for conversion files or conversion history.
 - Responsive HTML, CSS, and JavaScript frontend.
 
@@ -158,7 +158,7 @@ ConvertX/
 └── requirements.txt
 ```
 
-At runtime, private temporary conversion directories are created under `.convertx-temp/`. This directory is not part of the public media directory.
+At runtime, private temporary conversion directories are created under the operating-system temporary directory by default. Set `TEMP_CONVERSION_ROOT` to use a different scratch path.
 
 ## Windows installation
 
@@ -198,6 +198,10 @@ MAX_UPLOAD_MB=100
 MAX_TOTAL_UPLOAD_MB=200
 MAX_UPLOAD_FILES=20
 TEMP_FILE_RETENTION_SECONDS=3600
+MAX_IMAGE_PIXELS=40000000
+MAX_ARCHIVE_ENTRIES=1000
+MAX_ARCHIVE_UNPACKED_MB=256
+MAX_OUTPUT_MB=512
 ```
 
 Keep `.env` private and do not commit real passwords or Django secret keys.
@@ -220,7 +224,7 @@ GRANT ALL PRIVILEGES ON convertx_db.*
 FLUSH PRIVILEGES;
 ```
 
-Use the same database name, user, and password in `.env`. Django migrations create the framework and existing app tables. Conversion requests do not store uploaded files, converted outputs, or new conversion-history rows in MySQL.
+Use the same database name, user, and password in `.env`. Django migrations create the framework tables. Migration `tools.0002_delete_conversionjob` removes the legacy conversion-history table and its file paths; back up any history you need before migrating. Conversion requests do not store uploaded files or converted outputs in MySQL.
 
 ### 4. Apply migrations and start the site
 
@@ -279,44 +283,57 @@ Browser
   ├── GET /tool/<slug>/                 Render the selected tool and settings
   └── POST /process/<slug>/             Upload file(s) and conversion settings
              │
-             ├── Validate count, size, extension, and supported file content
-             ├── Create an isolated, random temporary directory
+             ├── Validate size, extension, claimed MIME type, and file content
+             ├── Create a private, random temporary directory
              ├── Convert with Python libraries or an installed external program
-             └── Return result metadata and a signed download URL
-                         │
-                         └── GET /download/<signed-token>/
-                                   Stream output; remove temporary directory
-                                   when the response closes
+             └── Stream the output in the same response; remove temporary files
+                 when the response closes
 ```
 
-The conversion runs in the Django request worker. Uploaded inputs and intermediate files stay in the job's temporary directory; outputs are not written to `MEDIA_ROOT` or to a database field by the conversion workflow.
+The conversion runs in the Django request worker. Uploaded inputs, intermediates, and outputs stay in a private operating-system temporary directory. The output is streamed directly from the processing request, so a later request does not need to find a file on the same server instance. Conversion output and upload paths are not stored in MySQL.
 
 ## Privacy and temporary-file cleanup
 
-- Every conversion uses a unique directory under `.convertx-temp/`.
-- Signed download URLs expire within the configured retention period, which is capped at 3,600 seconds.
+- Every conversion uses a unique directory under the OS temporary directory by default. Set `TEMP_CONVERSION_ROOT` to override it.
+- Temporary directories are private to the application account on POSIX systems and have unpredictable names.
 - Failed conversions remove their temporary directory immediately.
-- After a successful download response closes, its temporary directory is removed.
-- Middleware checks for expired abandoned directories during web requests.
-- Run the cleanup command manually or schedule it for times when the site is idle:
+- After a successful streamed response closes, its temporary directory is removed.
+- Middleware checks for abandoned temporary files during web requests. The maximum retention is one hour.
+- The cleanup command also expires files in the legacy app-owned `media/uploads`, `media/converted`, and `media/work` folders. It can be run manually:
 
   ```powershell
   python manage.py cleanup_files
   ```
 
-  On Windows, use Task Scheduler to run this command periodically. The legacy `ConversionJob` model/table is retained for compatibility with existing installations; current conversion requests do not use it.
+  Schedule it at least every five minutes with Windows Task Scheduler or a production scheduler; request middleware cannot clean files while the site is completely idle.
+- Migration `tools.0002_delete_conversionjob` removes the legacy conversion-history table, including its stored file paths. Back up or export any required history before applying it. The Django Admin site remains available for Django users, groups, and application administration, but it no longer records conversion jobs.
 
 Avoid uploading confidential files to a public deployment unless its operational and privacy controls meet your requirements.
 
 ## Security considerations
 
 - Configure `DEBUG=False`, a unique secret key, valid `ALLOWED_HOSTS`, HTTPS, and secure cookies before deployment.
-- The application enforces per-file, combined-upload, and file-count limits. Current defaults are 100 MB per file, 200 MB total, and 20 files.
-- Tool-specific extension allowlists are applied; PDFs and images receive basic content checks before conversion. Keep conversion libraries and external binaries updated.
-- Download access uses signed, expiring tokens; temporary files are not served from the public media URL.
-- ZIP and TAR extraction check archive paths and apply entry/size limits. Continue to treat untrusted archives as hostile input.
+- The application enforces per-file, combined-upload, and file-count limits. Current defaults are 100 MB per file, 200 MB total, 20 files, 40 million image pixels, 1,000 archive entries, 256 MB expanded archive data, and 512 MB output.
+- Tool-specific extension and MIME checks are paired with format signatures or parsers for supported file types. Limits also apply to image pixels, output size, and archive expansion.
+- Results are streamed as private, non-cacheable attachments. Media directories are not exposed through Django's debug media route.
+- ZIP, TAR, 7Z, and RAR extraction validate member paths and apply entry/expanded-size limits. Continue to treat untrusted archives as hostile input.
 - Run converters with OS-level resource limits and process isolation in production. Conversion timeouts and application-level validation do not replace sandboxing, malware scanning, rate limiting, storage quotas, or monitoring.
-- Use a task queue and isolated workers for large or long-running workloads if the deployment requires them.
+- HTML-to-PDF, LibreOffice, and FFmpeg process untrusted files; run these tools in isolated workers with restricted network egress and OS-level resource limits.
+
+## Deployment and Vercel assessment
+
+Django is supported by Vercel's Python runtime, but this repository has no Vercel-specific configuration and has not been deployed or integration-tested there. Vercel documentation says it can detect Django from `manage.py` and the WSGI/ASGI settings. Vercel's current Function request-body limit is 4.5 MB by default; a 20 MiB limit is in public beta and requires Fluid Compute, a 4 GB Performance function on Pro/Enterprise, and `VERCEL_SUPPORT_LARGE_REQUEST_BODY=1`. This is below ConvertX's 100 MB per-file default. Function execution, memory, and Python bundle limits also constrain media conversion: the documented defaults/maxima are 300 seconds on Hobby, up to 800 seconds on Pro/Enterprise (with an extended 1,800-second beta), 2 GB memory on Hobby and up to 4 GB on Pro/Enterprise, and 500 MB uncompressed for a standard Python bundle (large-function support up to 5 GB is beta).
+
+The current request streams the result from the same function invocation and deletes scratch files when the response closes; it does not rely on a later Vercel invocation finding a local file. The browser currently materializes the response as a Blob to provide an in-page download link, so very large outputs can also use significant client memory. This does not remove Vercel's upload-body, CPU, memory, package-size, or external-binary limitations. In particular:
+
+- Video/audio conversions need FFmpeg installed in the runtime; it is not installed by `requirements.txt`.
+- DOC/DOCX/XLSX/PPTX/RTF/HTML-to-PDF operations need LibreOffice; it is not installed by `requirements.txt`.
+- RAR extraction needs an UnRAR-compatible executable. 7Z, HEIC, and PDF/image processing also have native or resource-intensive dependencies.
+- Dependency bundle size and all conversions have not been tested in a Vercel build. Large or long-running conversions should not be considered Vercel-supported.
+
+For production, deploy Django on a container or VM service that supports the required upload size, conversion timeouts, memory/CPU, and private ephemeral scratch storage. Keep conversion processing and streamed download in one request where practical; isolate heavier external converters in restricted workers. Retain the existing MySQL configuration for Django administration only, not conversion history or file metadata, and schedule `cleanup_files` at least every five minutes. A static frontend may be hosted separately, but the conversion backend should not rely on durable/shared local filesystem behavior.
+
+Official references: [Vercel Django deployment](https://vercel.com/docs/frameworks/full-stack/django), [Python runtime](https://vercel.com/docs/functions/runtimes/python), and [Function limits](https://vercel.com/docs/functions/limitations).
 
 ## Tests and checks
 
@@ -337,7 +354,5 @@ python manage.py test
 
 ## Author and GitHub repository
 
-Author and repository details were not available in the project metadata when this README was prepared. Replace these placeholders when the canonical details are known:
-
-- **Author:** `YOUR_NAME`
-- **GitHub repository:** `https://github.com/YOUR_USERNAME/YOUR_REPOSITORY`
+- **Author:** Not specified.
+- **GitHub repository:** [harijonnalagadda234-arch/convertx](https://github.com/harijonnalagadda234-arch/convertx)
