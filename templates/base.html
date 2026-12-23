@@ -1,0 +1,38 @@
+{% load static %}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="ConvertX - convert, compress and manage files online.">
+  <title>{% block title %}ConvertX - All File Tools{% endblock %}</title>
+  <link rel="stylesheet" href="{% static 'css/style.css' %}">
+</head>
+<body>
+<header class="site-header">
+  <div class="header-inner">
+    <a class="brand" href="/" aria-label="ConvertX home">
+      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><path d="M5 11h18m0 0-5-5m5 5-5 5M27 21H9m0 0 5-5m-5 5 5 5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+      <span>Convert<span class="brand-accent">X</span></span>
+    </a>
+    <nav id="primary-navigation" aria-label="Primary navigation">
+      <a href="/">Home</a><a href="/tools/">All tools</a><a href="/tools/?category=PDF">PDF</a><a href="/tools/?category=Image">Images</a>
+    </nav>
+    <div class="header-actions"><a class="admin-link" href="/admin/">Admin</a><a class="header-cta" href="/tools/">Explore tools <span aria-hidden="true">↗</span></a></div>
+    <button class="menu-toggle" aria-label="Open navigation" aria-controls="primary-navigation" aria-expanded="false"><span></span><span></span></button>
+  </div>
+</header>
+<main>{% block content %}{% endblock %}</main>
+<footer class="footer">
+  <div class="footer-inner">
+    <div class="footer-about">
+      <a class="brand" href="/"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><path d="M5 11h18m0 0-5-5m5 5-5 5M27 21H9m0 0 5-5m-5 5 5 5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>Convert<span class="brand-accent">X</span></span></a>
+      <p>Every file task, handled with care.</p>
+    </div>
+    <div class="footer-links"><a href="/tools/">All tools</a><a href="/tools/?category=PDF">PDF tools</a><a href="/tools/?category=Image">Image tools</a><a href="/admin/">Administration</a></div>
+    <div class="footer-note"><span class="privacy-indicator"></span><small>Files are processed temporarily. Avoid uploading confidential material.</small></div>
+  </div>
+  <div class="footer-bottom"><small>© ConvertX</small><small>Built for a smoother file workflow.</small></div>
+</footer>
+<script src="{% static 'js/main.js' %}"></script>
+{% block scripts %}{% endblock %}
+</body></html>

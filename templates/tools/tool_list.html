@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}All Tools - ConvertX{% endblock %}
+{% block content %}
+<section class="page-hero"><div class="eyebrow">CONVERTX TOOLBOX</div><h1>Find the right <span>tool.</span></h1><p>Choose a tool to get started. No account required.</p></section>
+<section class="section">
+<form class="directory-search" method="get" action="/tools/" role="search">{% if active_category %}<input type="hidden" name="category" value="{{ active_category }}">{% endif %}<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8" stroke="currentColor" stroke-width="1.7"/><path d="m16 16 4.5 4.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg><input type="search" name="q" value="{{ query }}" placeholder="Search tools by name or format"><button class="btn primary small" type="submit">Search <span aria-hidden="true">↗</span></button></form>
+<div class="filters"><a class="{% if not active_category %}active{% endif %}" href="/tools/">All tools</a>{% for c in categories %}<a class="{% if active_category == c %}active{% endif %}" href="?category={{ c }}">{{ c }}</a>{% endfor %}</div>
+<div class="tool-grid">{% for tool in tools %}<a class="tool-card" href="/tool/{{ tool.slug }}/"><span class="tool-icon"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 3.5h8l4 4V20H6V3.5Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M14 4v4h4m-9 5h6m-2-2 2 2-2 2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span class="category">{{ tool.category }}</span><h3>{{ tool.name }}</h3><p>{{ tool.description }}</p><span class="card-arrow">↗</span></a>{% empty %}<p class="empty-state">No tools found. Try adjusting your search or category.</p>{% endfor %}</div>
+</section>
+{% endblock %}
