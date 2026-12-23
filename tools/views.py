@@ -28,6 +28,7 @@ from pypdf import PdfReader, PdfWriter
 from docx import Document
 from openpyxl import Workbook
 from pptx import Presentation
+from .dependencies import configure_rar_extractor, resolve_executable
 
 logger = logging.getLogger(__name__)
 
@@ -491,11 +492,64 @@ class TemporaryFileResponse(FileResponse):
             _remove_temp_dir(self.temp_directory)
 
 def _run_ffmpeg(args):
-    if not shutil.which("ffmpeg"):
-        raise RuntimeError("FFmpeg is not installed or not available on PATH.")
-    result = subprocess.run(["ffmpeg", "-y", *args], capture_output=True, text=True, timeout=600)
+    ffmpeg = resolve_executable("FFMPEG_BINARY", ("ffmpeg", "ffmpeg.exe"))
+    if not ffmpeg:
+        raise RuntimeError(
+            "FFmpeg is not available. Install it on PATH or configure FFMPEG_BINARY."
+        )
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *args],
+            capture_output=True,
+            text=True,
+            timeout=600,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("FFmpeg exceeded its 600-second processing limit.") from exc
+    except OSError as exc:
+        raise RuntimeError("FFmpeg could not be started.") from exc
     if result.returncode:
+        logger.warning("FFmpeg conversion failed with exit code %s.", result.returncode)
         raise RuntimeError("FFmpeg could not process this file. Check the format and try again.")
+    output = Path(args[-1])
+    if output.is_file():
+        _validate_ffprobe_output(output)
+
+def _validate_ffprobe_output(output):
+    ffprobe = resolve_executable("FFPROBE_BINARY", ("ffprobe", "ffprobe.exe"))
+    if not ffprobe:
+        return
+    try:
+        result = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type",
+                "-of",
+                "json",
+                str(output),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("FFprobe exceeded its 30-second output-validation limit.") from exc
+    except OSError as exc:
+        raise RuntimeError("FFprobe could not be started.") from exc
+    if result.returncode:
+        logger.warning("FFprobe rejected FFmpeg output with exit code %s.", result.returncode)
+        raise RuntimeError("FFmpeg produced an output file that could not be validated.")
+    try:
+        metadata = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("FFprobe returned invalid output metadata.") from exc
+    if not isinstance(metadata, dict) or not metadata.get("streams"):
+        raise RuntimeError("FFmpeg produced an output without a readable media stream.")
 
 def _open_image(path):
     im = Image.open(path)
@@ -506,16 +560,41 @@ def _open_image(path):
     return im
 
 def _libreoffice_convert(source, output_dir, output_format):
-    soffice = shutil.which("soffice") or shutil.which("libreoffice")
+    soffice = resolve_executable(
+        "LIBREOFFICE_BINARY",
+        ("soffice", "soffice.exe", "libreoffice", "libreoffice.exe"),
+    )
     if not soffice:
-        raise RuntimeError("LibreOffice is required. Install it and add soffice or libreoffice to PATH.")
-    result = subprocess.run([soffice, "--headless", "--convert-to", output_format, "--outdir", str(output_dir), str(source.path)], capture_output=True, text=True, timeout=300)
+        raise RuntimeError(
+            "LibreOffice is not available. Install it on PATH or configure LIBREOFFICE_BINARY."
+        )
+    profile = output_dir / ".libreoffice-profile"
+    profile.mkdir(exist_ok=True)
+    command = [
+        soffice,
+        "--headless",
+        f"-env:UserInstallation={profile.resolve().as_uri()}",
+        "--convert-to",
+        output_format,
+        "--outdir",
+        str(output_dir),
+        str(source.path),
+    ]
+    try:
+        result = subprocess.run(
+            command, capture_output=True, text=True, timeout=300, check=False
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("LibreOffice exceeded its 300-second conversion limit.") from exc
+    except OSError as exc:
+        raise RuntimeError("LibreOffice could not be started.") from exc
     if result.returncode:
+        logger.warning("LibreOffice conversion failed with exit code %s.", result.returncode)
         raise RuntimeError("LibreOffice could not complete the conversion.")
-    candidates = list(output_dir.glob("*." + output_format))
-    if not candidates:
+    output = output_dir / (Path(source.path).stem + "." + output_format)
+    if not output.is_file() or output.stat().st_size == 0:
         raise RuntimeError("LibreOffice did not produce an output file.")
-    return candidates[-1]
+    return output
 
 def _manual_image(source, output_dir, request):
     im = _open_image(source.path).copy()
@@ -716,7 +795,8 @@ def _convert(slug, uploaded_paths, output_dir, request):
             doc = pymupdf.open(source.path); archive = output_dir/"pdf-pages.zip"
             with zipfile.ZipFile(archive,"w",zipfile.ZIP_DEFLATED) as z:
                 for i,page in enumerate(doc):
-                    pix=page.get_pixmap(alpha=False); buf=io.BytesIO(); pix.save(buf, "png"); z.writestr("page-%d.png"%(i+1),buf.getvalue())
+                    pix = page.get_pixmap(alpha=False)
+                    z.writestr("page-%d.png" % (i + 1), pix.tobytes("png"))
             doc.close(); return archive
         return output
     if slug == "html-to-pdf":
@@ -981,6 +1061,16 @@ def _convert(slug, uploaded_paths, output_dir, request):
                 import rarfile
             except ImportError:
                 raise RuntimeError("RAR support requires rarfile and an external unrar executable.")
+            unrar = resolve_executable(
+                "UNRAR_BINARY",
+                ("unrar", "unrar.exe", "unar", "unar.exe", "bsdtar", "bsdtar.exe", "7z", "7z.exe", "7zz", "7zz.exe"),
+            )
+            if not unrar:
+                raise RuntimeError(
+                    "RAR support requires an UnRAR-compatible executable. "
+                    "Install one on PATH or configure UNRAR_BINARY."
+                )
+            configure_rar_extractor(rarfile, unrar)
             with rarfile.RarFile(source.path) as z:
                 entries = z.infolist()
                 if len(entries) > settings.MAX_ARCHIVE_ENTRIES or sum(getattr(entry, "file_size", 0) or 0 for entry in entries) > settings.MAX_ARCHIVE_UNPACKED_MB * 1024 * 1024:

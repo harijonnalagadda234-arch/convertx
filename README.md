@@ -136,11 +136,13 @@ ConvertX/
 │   └── wsgi.py
 ├── tools/
 │   ├── management/commands/cleanup_files.py
+│   ├── management/commands/check_converters.py
 │   ├── migrations/
 │   ├── admin.py
 │   ├── models.py
 │   ├── tests.py
 │   ├── urls.py
+│   ├── dependencies.py
 │   └── views.py
 ├── templates/
 │   ├── base.html
@@ -204,6 +206,10 @@ MAX_IMAGE_PIXELS=40000000
 MAX_ARCHIVE_ENTRIES=1000
 MAX_ARCHIVE_UNPACKED_MB=256
 MAX_OUTPUT_MB=512
+FFMPEG_BINARY=
+FFPROBE_BINARY=
+LIBREOFFICE_BINARY=
+UNRAR_BINARY=
 ```
 
 Keep `.env` private and do not commit real passwords or Django secret keys.
@@ -250,6 +256,7 @@ Local Windows MySQL remains on `127.0.0.1:3306` with `DB_SSL_VERIFY=False` in `.
 
 ```powershell
 python manage.py check
+python manage.py check_converters
 python manage.py migrate
 python manage.py createsuperuser
 python manage.py runserver
@@ -265,34 +272,69 @@ Public conversion tools do not require a user account. The superuser is for Djan
 ### FFmpeg — audio and video tools
 
 1. Install a Windows FFmpeg build from the [official FFmpeg download page](https://ffmpeg.org/download.html).
-2. Add the directory containing `ffmpeg.exe` to `PATH`.
+2. Add the directory containing `ffmpeg.exe` and `ffprobe.exe` to `PATH`, or set their executable paths in `.env`.
 3. Open a new PowerShell window and verify:
 
    ```powershell
    ffmpeg -version
+   ffprobe -version
    ```
+
+For Windows systems with WinGet, the following package IDs were verified during local setup:
+
+```powershell
+winget install --id Gyan.FFmpeg --exact
+winget install --id TheDocumentFoundation.LibreOffice --exact
+winget install --id 7zip.7zip --exact
+```
+
+Gyan.FFmpeg is a third-party Windows build listed by FFmpeg's download page. Restart PowerShell or VS Code after an installer changes `PATH`. 7-Zip is used as an UnRAR-compatible reader for RAR extraction; it does not create RAR archives.
+
+For Linux, install FFmpeg from your distribution or the official FFmpeg download page and ensure both executables are on the service `PATH`. ConvertX invokes them with an argument list (not a shell), applies a 600-second FFmpeg timeout, and uses FFprobe to validate output when FFprobe is available.
 
 ### LibreOffice — Office, RTF, and HTML-to-PDF conversions
 
 1. Install [LibreOffice for Windows](https://www.libreoffice.org/download/download-libreoffice/).
-2. Ensure `soffice.exe` (or `libreoffice.exe`) is available on `PATH`. On a standard Windows installation, the program directory is commonly `C:\Program Files\LibreOffice\program`.
+2. Ensure `soffice.exe` (or `libreoffice.exe`) is available on `PATH`, or set `LIBREOFFICE_BINARY` to its full path. On a standard Windows installation, the program directory is commonly `C:\Program Files\LibreOffice\program`.
 3. Open a new PowerShell window and verify that `soffice --version` runs.
+
+For Linux, install LibreOffice from your distribution or the official download page and ensure `soffice` is available to the Django service account. Each conversion uses a private LibreOffice profile beneath that conversion's temporary directory and has a 300-second timeout.
 
 ### Archive and PDF dependency notes
 
-- RAR extraction needs the Python `rarfile` dependency and an UnRAR-compatible executable available to the server.
+- RAR extraction needs the Python `rarfile` dependency and an UnRAR-compatible executable. Set `UNRAR_BINARY` to an installed `unrar`, `unar`, `bsdtar`, `7z`, or `7zz` executable when it is not on `PATH`.
 - 7Z extraction is handled through the Python `py7zr` dependency; a separate 7-Zip executable is not required by the current converter.
 - The current PDF renderer uses PyMuPDF, so Poppler is not required for PDF-to-image operations.
 
+### Executable configuration and status
+
+The four executable settings are optional when their programs are on `PATH`:
+
+| Variable | Executable | Used for |
+| --- | --- | --- |
+| `FFMPEG_BINARY` | `ffmpeg` | Audio and video conversion |
+| `FFPROBE_BINARY` | `ffprobe` | Validation of FFmpeg output when available |
+| `LIBREOFFICE_BINARY` | `soffice` or `libreoffice` | Office and HTML-to-PDF conversion |
+| `UNRAR_BINARY` | `unrar`, `unar`, `bsdtar`, `7z`, or `7zz` | RAR extraction |
+
+Use an absolute executable path when a service does not inherit the interactive user's `PATH`. On Windows, for example:
+
+```dotenv
+FFMPEG_BINARY='C:\ffmpeg\bin\ffmpeg.exe'
+FFPROBE_BINARY='C:\ffmpeg\bin\ffprobe.exe'
+LIBREOFFICE_BINARY='C:\Program Files\LibreOffice\program\soffice.exe'
+UNRAR_BINARY='C:\Program Files\7-Zip\7z.exe'
+```
+
+Run `python manage.py check_converters` to see which optional executables the current environment can resolve. A missing executable disables only the tools that require it; it does not prevent Django from starting.
+
 ## Screenshots
 
-Screenshot files are not included yet. Add captures to the paths below to display them in the GitHub README:
+Captured from the supplied live website:
 
-![ConvertX homepage screenshot placeholder](docs/screenshots/homepage.png)
+![ConvertX homepage](ConvertX_Documentation/live-homepage.png)
 
-![ConvertX tool directory screenshot placeholder](docs/screenshots/tool-directory.png)
-
-![ConvertX compression page screenshot placeholder](docs/screenshots/compression-tool.png)
+![ConvertX PDF compression page](ConvertX_Documentation/live-compress-pdf.png)
 
 ## Workflow and architecture
 
@@ -357,12 +399,26 @@ Official references: [Vercel Django deployment](https://vercel.com/docs/framewor
 
 ## Tests and checks
 
-Run Django checks and the application tests from the project directory:
+From the project directory, activate the virtual environment and run:
 
 ```powershell
+.\.venv\Scripts\Activate.ps1
+python -m pip check
 python manage.py check
+python manage.py check_converters
 python manage.py test
 ```
+
+`tools.tests.RegisteredToolSmokeTests` generates sample inputs and checks that all locally runnable outputs can be parsed or opened. When FFmpeg/FFprobe and LibreOffice are installed, integration smoke tests also exercise their media and document conversions. Those tests are skipped if their executables are unavailable. A real RAR archive is needed to verify RAR extraction; the project does not include one. A passing local suite is not a Vercel integration test.
+
+## Troubleshooting
+
+- **A converter is reported as missing:** Open a new terminal after changing `PATH`, run `python manage.py check_converters`, and set the matching absolute executable path in `.env` if the Django process still cannot resolve it.
+- **FFmpeg conversion or output validation fails:** Verify both `ffmpeg -version` and `ffprobe -version`. Confirm the input is a supported file and that the configured executables are from the same FFmpeg installation.
+- **LibreOffice conversion fails:** Verify `LIBREOFFICE_BINARY` points to `soffice.exe` (or `libreoffice` on Linux). Close stale LibreOffice processes and retry; ConvertX uses a separate temporary profile for each conversion.
+- **RAR extraction cannot be verified:** Ensure `rarfile` is installed and `UNRAR_BINARY` points to `unrar`, `unar`, `bsdtar`, `7z`, or `7zz`. Test using a valid RAR fixture; 7-Zip cannot create RAR archives.
+- **MySQL connection fails:** Confirm the MySQL service is running and check `DB_HOST`, `DB_PORT`, `DB_NAME`, and the local credentials in `.env`. Verify connectivity with a read-only `SELECT 1` before considering migrations.
+- **A migration is pending:** Review its operations before applying it. In particular, `tools.0002_delete_conversionjob` removes the legacy conversion-history table and may delete its records.
 
 ## Future improvements
 

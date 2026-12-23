@@ -113,5 +113,9 @@ MAX_IMAGE_PIXELS = int(os.getenv("MAX_IMAGE_PIXELS", "40000000"))
 MAX_ARCHIVE_ENTRIES = int(os.getenv("MAX_ARCHIVE_ENTRIES", "1000"))
 MAX_ARCHIVE_UNPACKED_MB = int(os.getenv("MAX_ARCHIVE_UNPACKED_MB", "256"))
 MAX_OUTPUT_MB = int(os.getenv("MAX_OUTPUT_MB", "512"))
+FFMPEG_BINARY = os.getenv("FFMPEG_BINARY", "").strip()
+FFPROBE_BINARY = os.getenv("FFPROBE_BINARY", "").strip()
+LIBREOFFICE_BINARY = os.getenv("LIBREOFFICE_BINARY", "").strip()
+UNRAR_BINARY = os.getenv("UNRAR_BINARY", "").strip()
 
 # Admin-only authentication is enabled; public tools do not require user accounts.
