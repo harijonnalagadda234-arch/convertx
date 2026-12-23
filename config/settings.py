@@ -2,6 +2,7 @@ import os
 import hashlib
 import tempfile
 from pathlib import Path
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -46,15 +47,43 @@ TEMPLATES = [{
 WSGI_APPLICATION = "config.wsgi.application"
 ASGI_APPLICATION = "config.asgi.application"
 
+DB_HOST = os.getenv("DB_HOST", "127.0.0.1")
+DB_SSL_CA = os.getenv("DB_SSL_CA", "").strip()
+DB_SSL_VERIFY_VALUE = os.getenv("DB_SSL_VERIFY")
+IS_TIDB_CLOUD_HOST = "tidbcloud.com" in DB_HOST.lower()
+
+if DB_SSL_VERIFY_VALUE is None:
+    DB_SSL_VERIFY = IS_TIDB_CLOUD_HOST
+elif DB_SSL_VERIFY_VALUE.strip().lower() in {"1", "true", "yes", "on"}:
+    DB_SSL_VERIFY = True
+elif DB_SSL_VERIFY_VALUE.strip().lower() in {"0", "false", "no", "off"}:
+    DB_SSL_VERIFY = False
+else:
+    raise ImproperlyConfigured("DB_SSL_VERIFY must be a boolean value.")
+
+if IS_TIDB_CLOUD_HOST and not DB_SSL_VERIFY:
+    raise ImproperlyConfigured("TLS certificate verification cannot be disabled for TiDB Cloud.")
+if DB_SSL_CA and not Path(DB_SSL_CA).is_file():
+    raise ImproperlyConfigured("DB_SSL_CA must point to a readable CA certificate file.")
+
+DATABASE_OPTIONS = {"charset": "utf8mb4"}
+if DB_SSL_VERIFY:
+    DATABASE_OPTIONS.update({
+        "ssl_verify_cert": True,
+        "ssl_verify_identity": True,
+    })
+    if DB_SSL_CA:
+        DATABASE_OPTIONS["ssl_ca"] = DB_SSL_CA
+
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.mysql",
         "NAME": os.getenv("DB_NAME", "convertx_db"),
-        "USER": os.getenv("DB_USER", "root"),
+        "USER": os.getenv("DB_USER", ""),
         "PASSWORD": os.getenv("DB_PASSWORD", ""),
-        "HOST": os.getenv("DB_HOST", "127.0.0.1"),
+        "HOST": DB_HOST,
         "PORT": os.getenv("DB_PORT", "3306"),
-        "OPTIONS": {"charset": "utf8mb4"},
+        "OPTIONS": DATABASE_OPTIONS,
     }
 }
 

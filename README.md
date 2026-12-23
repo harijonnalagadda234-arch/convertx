@@ -115,7 +115,7 @@ The PDF compressor accepts a target size in MB, Low/Medium/High preset, image qu
 | Area | Technologies |
 | --- | --- |
 | Backend | Python 3.11+, Django 5.2 |
-| Database | MySQL 8+, `mysqlclient` |
+| Database | MySQL-compatible MySQL/TiDB Cloud, PyMySQL |
 | Frontend | Django templates, HTML, CSS, JavaScript |
 | Images | Pillow, `pillow-heif`, `qrcode` |
 | PDF | PyMuPDF, pypdf |
@@ -194,6 +194,8 @@ DB_USER=convertx_user
 DB_PASSWORD=replace-with-your-local-password
 DB_HOST=127.0.0.1
 DB_PORT=3306
+DB_SSL_VERIFY=False
+DB_SSL_CA=
 MAX_UPLOAD_MB=100
 MAX_TOTAL_UPLOAD_MB=200
 MAX_UPLOAD_FILES=20
@@ -225,6 +227,24 @@ FLUSH PRIVILEGES;
 ```
 
 Use the same database name, user, and password in `.env`. Django migrations create the framework tables. Migration `tools.0002_delete_conversionjob` removes the legacy conversion-history table and its file paths; back up any history you need before migrating. Conversion requests do not store uploaded files or converted outputs in MySQL.
+
+### TiDB Cloud production configuration
+
+Set these values in the production platform's environment-variable settings; do not commit real credentials:
+
+```dotenv
+DB_NAME=<database-name>
+DB_USER=<TiDB Cloud username from the Connect dialog>
+DB_PASSWORD=<TiDB Cloud password>
+DB_HOST=<TiDB Cloud endpoint>
+DB_PORT=<port from the TiDB Cloud Connect dialog>
+DB_SSL_VERIFY=True
+DB_SSL_CA=<path-to-CA-PEM>
+```
+
+The Django MySQL backend remains unchanged. When `DB_HOST` contains `tidbcloud.com`, settings enable TLS certificate and hostname verification by default and refuse an explicit attempt to disable it. `DB_SSL_CA` is optional when the runtime's trusted CA store contains the issuer; for TiDB Cloud Dedicated, configure the CA certificate downloaded from the cluster's Connect dialog. For Starter/Essential, use the system trust store or provide the recommended root CA. The certificate file must be present at that path in the deployed runtime. TiDB Cloud usernames can be tier-specific; use the exact value shown in its Connect dialog. Ensure the TiDB Cloud network/IP access list permits the backend's egress.
+
+Local Windows MySQL remains on `127.0.0.1:3306` with `DB_SSL_VERIFY=False` in `.env.example`. The database username and password are read only from environment variables.
 
 ### 4. Apply migrations and start the site
 
